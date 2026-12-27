@@ -11,6 +11,9 @@ COPY package*.json ./
 # Install production dependencies only
 RUN npm ci --omit=dev && npm cache clean --force
 
+# npm is not needed at runtime, and its bundled packages carry known vulnerabilities
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
+
 # Copy source code
 COPY src ./src
 
