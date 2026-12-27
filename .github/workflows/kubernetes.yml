@@ -1,0 +1,106 @@
+name: Kubernetes
+
+on:
+  push:
+    branches: [main, dev, 'feature/**', 'fix/**']
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  minikube:
+    name: Deploy to Minikube
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: student-course-management
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Start Minikube
+        run: minikube start --driver=docker --wait=all
+
+      - name: Build images inside the cluster
+        run: |
+          docker build -f docker/backend.Dockerfile -t scms-backend:latest ./backend
+          docker build -f docker/frontend.Dockerfile -t scms-frontend:latest .
+          minikube image load scms-backend:latest
+          minikube image load scms-frontend:latest
+
+      # Random values that exist only for this run.
+      - name: Create namespace and secret
+        run: |
+          DB_PASSWORD=$(openssl rand -hex 16)
+          kubectl apply -f kubernetes/namespace.yaml
+          kubectl create secret generic scms-secrets -n scms \
+            --from-literal=POSTGRES_PASSWORD="$DB_PASSWORD" \
+            --from-literal=DATABASE_URL="postgresql://postgres:$DB_PASSWORD@postgres:5432/scms_db" \
+            --from-literal=JWT_SECRET="$(openssl rand -hex 32)"
+
+      - name: Deploy database, backend and frontend
+        run: |
+          kubectl apply -f kubernetes/configmap.yaml -f kubernetes/postgres.yaml
+          kubectl rollout status deployment/postgres -n scms --timeout=180s
+          kubectl apply -f kubernetes/deployment.yaml -f kubernetes/service.yaml -f kubernetes/nodeport.yaml
+          kubectl rollout status deployment/scms-backend -n scms --timeout=240s
+          kubectl rollout status deployment/scms-frontend -n scms --timeout=180s
+          kubectl get pods,svc,pvc -n scms -o wide
+
+      - name: Open the app on port 30080
+        run: |
+          APP="http://$(minikube ip):30080"
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          curl -fsS --retry 10 --retry-all-errors "$APP/api/health"
+          npm ci --prefix e2e
+          cd e2e
+          npx playwright install --with-deps chromium
+          mkdir -p screenshots
+          npx playwright screenshot --wait-for-timeout=3000 "$APP/login" screenshots/kubernetes-app.png
+
+      - name: Scale the backend from 2 to 5 pods
+        run: |
+          kubectl get pods -n scms -l app=scms-backend
+          kubectl scale deployment/scms-backend -n scms --replicas=5
+          kubectl rollout status deployment/scms-backend -n scms --timeout=180s
+          kubectl get pods -n scms -l app=scms-backend
+
+      - name: Delete a pod and watch Kubernetes replace it
+        run: |
+          pod=$(kubectl get pods -n scms -l app=scms-backend -o jsonpath='{.items[0].metadata.name}')
+          echo "Deleting $pod"
+          kubectl delete pod -n scms "$pod"
+          kubectl rollout status deployment/scms-backend -n scms --timeout=180s
+          kubectl get pods -n scms -l app=scms-backend
+
+      - name: Delete the database pod and check the data is still there
+        run: |
+          body="{\"name\":\"Persistence Check\",\"email\":\"persist@scms.edu\",\"password\":\"$(openssl rand -hex 12)\"}"
+          echo "$body" > /tmp/user.json
+          curl -fsS -H 'Content-Type: application/json' -d @/tmp/user.json "$APP/api/auth/register" > /dev/null
+          echo "User registered."
+          kubectl delete pod -n scms -l app=postgres
+          kubectl rollout status deployment/postgres -n scms --timeout=180s
+          kubectl get pods -n scms
+          curl -fsS --retry 20 --retry-delay 3 --retry-all-errors -H 'Content-Type: application/json' \
+            -d @/tmp/user.json "$APP/api/auth/login" > /dev/null
+          echo "Login worked after the database pod was replaced: data was kept."
+
+      - name: Upload screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: kubernetes-app
+          path: student-course-management/e2e/screenshots/kubernetes-app.png
+
+      - name: Cluster details on failure
+        if: failure()
+        run: |
+          kubectl get pods -n scms
+          kubectl describe pods -n scms | tail -60
+          kubectl logs -n scms -l app=scms-backend --tail=50
