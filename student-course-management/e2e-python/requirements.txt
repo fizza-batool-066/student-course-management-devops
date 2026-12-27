@@ -1,0 +1,3 @@
+pytest>=8.0,<9.0
+selenium>=4.17.2,<5.0
+pyleniumio==1.21.0
