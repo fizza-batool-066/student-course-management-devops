@@ -4,9 +4,11 @@
   become: true
 
   vars:
-    app_repo_url: "https://github.com/YOUR_USERNAME/student-course-management.git"
+    app_repo_url: "https://github.com/fizza-batool-066/student-course-management-devops.git"
     app_repo_branch: "main"
-    app_dir: "/opt/student-course-management"
+    repo_dir: "/opt/student-course-management-devops"
+    # The application lives in a subfolder of the repository
+    app_dir: "{{ repo_dir }}/student-course-management"
     nodejs_major_version: "22"
     compose_file: "docker-compose.prod.yml"
     # Provide sensitive values via ansible-vault or --extra-vars
@@ -94,7 +96,7 @@
     - name: Clone Student Course Management System repository
       ansible.builtin.git:
         repo: "{{ app_repo_url }}"
-        dest: "{{ app_dir }}"
+        dest: "{{ repo_dir }}"
         version: "{{ app_repo_branch }}"
         force: true
 

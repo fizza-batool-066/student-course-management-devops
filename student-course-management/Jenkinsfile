@@ -136,7 +136,7 @@ pipeline {
                 sshagent(credentials: ['aws-ec2-ssh-key']) {
                     sh """
                         ssh -o StrictHostKeyChecking=no ubuntu@${DEPLOY_HOST} '
-                            cd /opt/student-course-management &&
+                            cd /opt/student-course-management-devops/student-course-management &&
                             git pull origin main &&
                             docker compose -f docker-compose.prod.yml pull &&
                             docker compose -f docker-compose.prod.yml up -d --build &&
