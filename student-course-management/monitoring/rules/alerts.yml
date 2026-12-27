@@ -1,0 +1,17 @@
+groups:
+  - name: scms
+    rules:
+      - alert: AppDown
+        expr: up{job="scms-backend"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "The SCMS backend is not responding"
+      - alert: HighCPU
+        expr: 100 * (1 - avg(rate(node_cpu_seconds_total{mode="idle"}[2m]))) > 80
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Server CPU has been above 80% for 2 minutes"
