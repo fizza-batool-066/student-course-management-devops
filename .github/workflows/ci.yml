@@ -95,7 +95,8 @@ jobs:
         run: |
           failed=0
           for service in backend frontend; do
-            image=$(docker compose images -q "$service")
+            # Scan by name: newer Docker Engines refuse to export an image by its bare ID
+            image="student-course-management-$service"
             docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY_IMAGE" \
               image --severity CRITICAL --ignore-unfixed --exit-code 1 "$image" || failed=1
           done

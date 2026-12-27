@@ -17,7 +17,10 @@ COPY frontend/ ./
 RUN npm run build
 
 # Stage 2: Production Nginx server
-FROM nginx:1.27-alpine AS production
+FROM nginx:stable-alpine AS production
+
+# Apply security updates published after the base image was built
+RUN apk upgrade --no-cache
 
 COPY --from=builder /app/dist /usr/share/nginx/html
 COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
