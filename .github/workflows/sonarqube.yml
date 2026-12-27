@@ -1,0 +1,87 @@
+name: SonarQube
+
+on:
+  push:
+    branches: [main, dev, 'feature/**', 'fix/**']
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sonarqube:
+    name: Code quality scan
+    runs-on: ubuntu-latest
+    services:
+      sonarqube:
+        image: sonarqube:community
+        env:
+          SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: 'true'
+        ports:
+          - 9000:9000
+    defaults:
+      run:
+        shell: bash
+        working-directory: student-course-management
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Wait for SonarQube
+        run: |
+          for i in $(seq 1 60); do
+            curl -s http://localhost:9000/api/system/status | grep -q '"UP"' && exit 0
+            sleep 5
+          done
+          exit 1
+
+      # The server is thrown away after this run.
+      - name: Create a scanner token
+        run: |
+          password="Ci-$(openssl rand -hex 16)-A1!"
+          echo "::add-mask::$password"
+          curl -fsS -u admin:admin -X POST "http://localhost:9000/api/users/change_password" \
+            --data-urlencode login=admin --data-urlencode previousPassword=admin --data-urlencode "password=$password"
+          token=$(curl -fsS -u "admin:$password" -X POST "http://localhost:9000/api/user_tokens/generate?name=ci" | jq -r .token)
+          echo "::add-mask::$token"
+          echo "SONAR_ADMIN_PASSWORD=$password" >> "$GITHUB_ENV"
+          echo "SONAR_TOKEN=$token" >> "$GITHUB_ENV"
+
+      - name: Scan the code
+        run: |
+          chmod -R a+rwX .
+          docker run --rm --network host -e SONAR_HOST_URL=http://localhost:9000 -e SONAR_TOKEN \
+            -v "$PWD:/usr/src" sonarsource/sonar-scanner-cli \
+            -Dproject.settings=jenkins/sonar-project.properties -Dsonar.qualitygate.wait=true
+
+      - name: List issues and fail on critical ones
+        if: always()
+        run: |
+          api="http://localhost:9000/api/issues/search?componentKeys=student-course-management&resolved=false&ps=500"
+          curl -fsS -u "$SONAR_TOKEN:" "$api" > issues.json
+          echo "Open issues: $(jq .total issues.json)"
+          jq -r '.issues[] | "\(.severity) \(.type) \(.component | split(":")[1]):\(.line // 0) \(.message)"' issues.json | sort
+          critical=$(curl -fsS -u "$SONAR_TOKEN:" "$api&severities=BLOCKER,CRITICAL" | jq .total)
+          echo "Critical or blocker issues: $critical"
+          [ "$critical" -eq 0 ]
+
+      - name: Screenshot the results
+        if: always()
+        run: |
+          cd e2e
+          npm ci
+          npx playwright install --with-deps chromium
+          mkdir -p screenshots
+          node scripts/sonar-shot.js
+
+      - name: Upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonarqube-screenshot
+          path: student-course-management/e2e/screenshots/sonarqube.png
+          if-no-files-found: ignore
