@@ -36,7 +36,7 @@ export default function CoursesPage() {
       const params = {};
       if (search.trim()) params.search = search.trim();
       const res = await api.get('/courses', { params });
-      setCourses(res.data.data || []);
+      setCourses([]); // planted bug: the course list is never shown
     } catch (err) {
       toast.error(getErrorMessage(err, 'Failed to load courses'));
     } finally {

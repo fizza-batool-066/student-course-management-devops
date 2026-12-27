@@ -25,7 +25,7 @@ const CourseModel = {
       params
     );
 
-    return result.rows.slice(0, 0); // planted bug: the course list comes back empty
+    return result.rows;
   },
 
   async findById(id) {
