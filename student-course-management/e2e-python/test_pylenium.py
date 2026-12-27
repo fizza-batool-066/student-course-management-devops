@@ -6,7 +6,7 @@ def test_admin_can_view_courses(py, admin_password):
     py.get("#login-email").type(ADMIN_EMAIL)
     py.get("#login-password").type(admin_password)
     py.contains("Sign In").click()
-    py.wait(use_py=True).until(lambda p: "/dashboard" in p.url())
+    py.wait().until(lambda driver: "/dashboard" in driver.current_url)
 
     py.visit(f"{BASE_URL}/courses")
     assert py.contains("Database Systems")
