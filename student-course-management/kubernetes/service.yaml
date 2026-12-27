@@ -1,0 +1,31 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: scms
+  labels:
+    app: scms-backend
+spec:
+  type: ClusterIP
+  selector:
+    app: scms-backend
+  ports:
+    - name: http
+      port: 5000
+      targetPort: 5000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: scms
+  labels:
+    app: scms-frontend
+spec:
+  type: ClusterIP
+  selector:
+    app: scms-frontend
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80

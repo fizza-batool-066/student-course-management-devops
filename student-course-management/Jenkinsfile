@@ -1,0 +1,162 @@
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        disableConcurrentBuilds()
+    }
+
+    environment {
+        DOCKER_REGISTRY    = 'docker.io'
+        DOCKER_IMAGE_PREFIX = credentials('docker-hub-username') // Secret text credential
+        BACKEND_IMAGE      = "${DOCKER_IMAGE_PREFIX}/scms-backend"
+        FRONTEND_IMAGE     = "${DOCKER_IMAGE_PREFIX}/scms-frontend"
+        IMAGE_TAG          = "${env.BUILD_NUMBER}"
+        DEPLOY_HOST        = credentials('aws-ec2-host')          // Secret text credential
+        ENABLE_SECURITY    = 'false'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                sh 'git log -1 --oneline'
+            }
+        }
+
+        stage('Install Dependencies') {
+            parallel {
+                stage('Backend Dependencies') {
+                    steps {
+                        dir('backend') {
+                            sh 'npm ci'
+                        }
+                    }
+                }
+                stage('Frontend Dependencies') {
+                    steps {
+                        dir('frontend') {
+                            sh 'npm ci'
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Run Tests') {
+            parallel {
+                stage('Backend API Tests') {
+                    steps {
+                        dir('backend') {
+                            sh 'npm test'
+                        }
+                    }
+                }
+                stage('Frontend Component Tests') {
+                    steps {
+                        dir('frontend') {
+                            sh 'npm test'
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Build Frontend') {
+            steps {
+                dir('frontend') {
+                    sh 'npm run build'
+                }
+            }
+        }
+
+        stage('Build Backend') {
+            steps {
+                dir('backend') {
+                    sh 'npm run build'
+                }
+            }
+        }
+
+        stage('SonarQube & Security Scan') {
+            when {
+                expression { env.ENABLE_SECURITY == 'true' }
+            }
+            steps {
+                sh 'chmod +x jenkins/trivy-scan.sh && ./jenkins/trivy-scan.sh fs .'
+                withSonarQubeEnv('SonarQube') {
+                    sh 'sonar-scanner -Dproject.settings=jenkins/sonar-project.properties'
+                }
+            }
+        }
+
+        stage('Docker Build') {
+            steps {
+                sh """
+                    docker build -f docker/backend.Dockerfile -t ${BACKEND_IMAGE}:${IMAGE_TAG} -t ${BACKEND_IMAGE}:latest ./backend
+                    docker build -f docker/frontend.Dockerfile -t ${FRONTEND_IMAGE}:${IMAGE_TAG} -t ${FRONTEND_IMAGE}:latest .
+                """
+            }
+        }
+
+        stage('Docker Image Scan (Trivy)') {
+            when {
+                expression { env.ENABLE_SECURITY == 'true' }
+            }
+            steps {
+                sh """
+                    ./jenkins/trivy-scan.sh image ${BACKEND_IMAGE}:${IMAGE_TAG}
+                    ./jenkins/trivy-scan.sh image ${FRONTEND_IMAGE}:${IMAGE_TAG}
+                """
+            }
+        }
+
+        stage('Docker Push') {
+            steps {
+                withCredentials([usernamePassword(
+                    credentialsId: 'docker-hub-credentials',
+                    usernameVariable: 'DOCKER_USER',
+                    passwordVariable: 'DOCKER_PASS'
+                )]) {
+                    sh """
+                        echo "\$DOCKER_PASS" | docker login -u "\$DOCKER_USER" --password-stdin
+                        docker push ${BACKEND_IMAGE}:${IMAGE_TAG}
+                        docker push ${BACKEND_IMAGE}:latest
+                        docker push ${FRONTEND_IMAGE}:${IMAGE_TAG}
+                        docker push ${FRONTEND_IMAGE}:latest
+                        docker logout
+                    """
+                }
+            }
+        }
+
+        stage('Deploy') {
+            steps {
+                sshagent(credentials: ['aws-ec2-ssh-key']) {
+                    sh """
+                        ssh -o StrictHostKeyChecking=no ubuntu@${DEPLOY_HOST} '
+                            cd /opt/student-course-management &&
+                            git pull origin main &&
+                            docker compose -f docker-compose.prod.yml pull &&
+                            docker compose -f docker-compose.prod.yml up -d --build &&
+                            docker image prune -f
+                        '
+                    """
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "Pipeline succeeded! Deployed tag: ${IMAGE_TAG}"
+        }
+        failure {
+            echo "Pipeline failed! Check console logs for stage details."
+        }
+        always {
+            cleanWs(deleteDirs: true, notFailBuild: true)
+        }
+    }
+}

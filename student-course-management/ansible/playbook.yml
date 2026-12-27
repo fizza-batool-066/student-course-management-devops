@@ -1,0 +1,188 @@
+---
+- name: Provision and Deploy Student Course Management System
+  hosts: webservers
+  become: true
+
+  vars:
+    app_repo_url: "https://github.com/YOUR_USERNAME/student-course-management.git"
+    app_repo_branch: "main"
+    app_dir: "/opt/student-course-management"
+    nodejs_major_version: "22"
+    compose_file: "docker-compose.prod.yml"
+    # Provide sensitive values via ansible-vault or --extra-vars
+    database_url: "{{ lookup('env', 'DATABASE_URL') | default('', true) }}"
+    jwt_secret: "{{ lookup('env', 'JWT_SECRET') | default('', true) }}"
+    cors_origin: "http://{{ ansible_host }}"
+
+  tasks:
+    - name: Update apt package index
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install prerequisite packages and Git
+      ansible.builtin.apt:
+        name:
+          - git
+          - curl
+          - ca-certificates
+          - gnupg
+          - lsb-release
+          - apt-transport-https
+          - nginx
+        state: present
+
+    - name: Create apt keyrings directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Download Docker GPG key
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+
+    - name: Add Docker APT repository
+      ansible.builtin.apt_repository:
+        repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+        filename: docker
+        state: present
+
+    - name: Install Docker Engine and Docker Compose plugin
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: true
+
+    - name: Ensure Docker service is started and enabled
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Add ubuntu user to docker group
+      ansible.builtin.user:
+        name: ubuntu
+        groups: docker
+        append: true
+
+    - name: Install Node.js {{ nodejs_major_version }}.x via NodeSource
+      ansible.builtin.shell: |
+        curl -fsSL https://deb.nodesource.com/setup_{{ nodejs_major_version }}.x | bash -
+        apt-get install -y nodejs
+      args:
+        creates: /usr/bin/node
+
+    - name: Verify installed versions
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - git --version
+        - docker --version
+        - docker compose version
+        - node --version
+        - nginx -v
+      register: version_checks
+      changed_when: false
+
+    - name: Clone Student Course Management System repository
+      ansible.builtin.git:
+        repo: "{{ app_repo_url }}"
+        dest: "{{ app_dir }}"
+        version: "{{ app_repo_branch }}"
+        force: true
+
+    - name: Create production .env file from template if variables provided
+      ansible.builtin.copy:
+        dest: "{{ app_dir }}/.env"
+        mode: "0600"
+        content: |
+          NODE_ENV=production
+          BACKEND_PORT=5000
+          FRONTEND_PORT=3000
+          DATABASE_URL={{ database_url }}
+          DATABASE_SSL=true
+          JWT_SECRET={{ jwt_secret }}
+          JWT_EXPIRES_IN=7d
+          CORS_ORIGIN={{ cors_origin }}
+          VITE_API_URL=/api
+      when: database_url != '' and jwt_secret != ''
+
+    - name: Ensure .env exists before starting Docker Compose
+      ansible.builtin.stat:
+        path: "{{ app_dir }}/.env"
+      register: env_file
+
+    - name: Fail with instructions if .env file is missing
+      ansible.builtin.fail:
+        msg: "Missing {{ app_dir }}/.env. Pass DATABASE_URL and JWT_SECRET via env/vault or create .env manually."
+      when: not env_file.stat.exists
+
+    - name: Configure Nginx reverse proxy for SCMS
+      ansible.builtin.copy:
+        dest: /etc/nginx/sites-available/scms
+        mode: "0644"
+        content: |
+          server {
+              listen 80;
+              server_name _;
+
+              location / {
+                  proxy_pass http://127.0.0.1:3000;
+                  proxy_http_version 1.1;
+                  proxy_set_header Upgrade $http_upgrade;
+                  proxy_set_header Connection 'upgrade';
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+              }
+
+              location /api/ {
+                  proxy_pass http://127.0.0.1:5000/api/;
+                  proxy_http_version 1.1;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+              }
+          }
+      notify: Reload Nginx
+
+    - name: Enable SCMS Nginx site
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/scms
+        dest: /etc/nginx/sites-enabled/scms
+        state: link
+      notify: Reload Nginx
+
+    - name: Remove default Nginx site
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Reload Nginx
+
+    - name: Ensure Nginx is started and enabled
+      ansible.builtin.service:
+        name: nginx
+        state: started
+        enabled: true
+
+    - name: Build and run application via Docker Compose
+      ansible.builtin.command:
+        cmd: "docker compose -f {{ compose_file }} up -d --build"
+        chdir: "{{ app_dir }}"
+      register: compose_result
+      changed_when: "'Started' in compose_result.stdout or 'Created' in compose_result.stdout or 'Built' in compose_result.stdout"
+
+  handlers:
+    - name: Reload Nginx
+      ansible.builtin.service:
+        name: nginx
+        state: reloaded
