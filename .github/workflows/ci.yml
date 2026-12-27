@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev, 'feature/**', 'fix/**']
+  pull_request:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+env:
+  # 0.69.3 predates the malicious Trivy releases of March 2026 (0.69.4 to 0.69.6).
+  TRIVY_IMAGE: aquasec/trivy:0.69.3
+
+jobs:
+  unit-tests:
+    name: Unit tests and build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Backend tests
+        working-directory: student-course-management/backend
+        run: |
+          npm ci
+          npm test
+
+      - name: Frontend tests and build
+        working-directory: student-course-management/frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+  containers:
+    name: Containers, UI tests and image scan
+    needs: unit-tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: student-course-management
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Throwaway values for this run only. Nothing here reaches a real database.
+      - name: Create test environment
+        run: |
+          DB_PASSWORD=$(openssl rand -hex 16)
+          JWT_SECRET=$(openssl rand -hex 32)
+          ADMIN_PASSWORD=$(openssl rand -hex 16)
+          echo "::add-mask::$ADMIN_PASSWORD"
+          echo "E2E_ADMIN_PASSWORD=$ADMIN_PASSWORD" >> "$GITHUB_ENV"
+          {
+            echo "POSTGRES_PASSWORD=$DB_PASSWORD"
+            echo "DATABASE_URL=postgresql://postgres:$DB_PASSWORD@postgres:5432/scms_db"
+            echo "DATABASE_SSL=false"
+            echo "JWT_SECRET=$JWT_SECRET"
+          } > .env
+
+      - name: Build images and start all three tiers
+        run: docker compose up -d --build --wait
+
+      - name: Show running containers
+        run: docker compose ps
+
+      - name: Seed the admin account
+        run: docker compose exec -T -e SEED_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" backend node src/config/seed.js
+
+      - name: Playwright UI tests
+        working-directory: student-course-management/e2e
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npx playwright test
+
+      - name: Upload test report and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results
+          path: |
+            student-course-management/e2e/playwright-report/
+            student-course-management/e2e/screenshots/
+            student-course-management/e2e/test-results/
+          if-no-files-found: ignore
+
+      - name: Trivy scan (fails on critical vulnerabilities)
+        run: |
+          failed=0
+          for service in backend frontend; do
+            image=$(docker compose images -q "$service")
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY_IMAGE" \
+              image --severity CRITICAL --ignore-unfixed --exit-code 1 "$image" || failed=1
+          done
+          exit $failed
+
+      - name: Container logs
+        if: failure()
+        run: docker compose logs --tail=100
