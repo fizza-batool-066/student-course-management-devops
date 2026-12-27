@@ -1,0 +1,85 @@
+name: Monitoring
+
+on:
+  push:
+    branches: [main, dev, 'feature/**', 'fix/**']
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  monitoring:
+    name: Prometheus, Grafana and alerts
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: student-course-management
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Create test environment
+        run: |
+          DB_PASSWORD=$(openssl rand -hex 16)
+          echo "GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
+          {
+            echo "POSTGRES_PASSWORD=$DB_PASSWORD"
+            echo "DATABASE_URL=postgresql://postgres:$DB_PASSWORD@postgres:5432/scms_db"
+            echo "DATABASE_SSL=false"
+            echo "JWT_SECRET=$(openssl rand -hex 32)"
+          } > .env
+
+      - name: Start the app and monitoring with one command
+        run: |
+          bash scripts/stack.sh up
+          docker compose ps
+          docker compose -f monitoring/docker-compose.monitoring.yml ps
+
+      - name: Send some traffic
+        run: |
+          for i in $(seq 1 120); do curl -s http://localhost:3000/api/health > /dev/null; sleep 0.5; done
+
+      - name: Check Prometheus targets
+        run: |
+          sleep 20
+          curl -fsS http://localhost:9090/api/v1/targets | jq -r '.data.activeTargets[] | "\(.labels.job): \(.health)"' | tee targets.txt
+          ! grep -v ': up$' targets.txt
+
+      - name: Screenshots while the app is up
+        run: |
+          cd e2e
+          npm ci
+          npx playwright install --with-deps chromium
+          node scripts/monitoring-shots.js up
+
+      - name: Stop the app and wait for the AppDown alert
+        run: |
+          docker compose stop backend
+          for i in $(seq 1 30); do
+            curl -s http://localhost:9093/api/v2/alerts | jq -e 'any(.[]; .labels.alertname == "AppDown")' > /dev/null && break
+            sleep 5
+          done
+          echo "Prometheus:"; curl -fsS http://localhost:9090/api/v1/alerts | jq '.data.alerts[] | {alert: .labels.alertname, state}'
+          echo "Alertmanager:"; curl -fsS http://localhost:9093/api/v2/alerts | jq -e '[.[] | .labels.alertname] | index("AppDown") != null'
+
+      - name: Screenshots while the app is down
+        run: |
+          cd e2e
+          node scripts/monitoring-shots.js down
+
+      - name: Stop everything with one command
+        if: always()
+        run: bash scripts/stack.sh down
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitoring-screenshots
+          path: student-course-management/e2e/screenshots/
