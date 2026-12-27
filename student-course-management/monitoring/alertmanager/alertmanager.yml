@@ -1,0 +1,9 @@
+# Alerts are collected and shown in the Alertmanager page. Add an email or Slack
+# receiver here to be notified.
+route:
+  receiver: ui-only
+  group_by: [alertname]
+  group_wait: 5s
+
+receivers:
+  - name: ui-only
